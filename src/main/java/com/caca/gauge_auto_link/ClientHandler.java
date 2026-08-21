@@ -35,7 +35,7 @@ public final class ClientHandler {
     private static final DustParticleOptions DUST = new DustParticleOptions(GREEN, 0.8f);
     private static final List<BlockPos> matches = new ArrayList<>();
     private static final RandomSource random = RandomSource.create();
-    private static int ticksUntilScan;
+    private static boolean wasCrouching;
     private static Level trackedLevel;
 
     private ClientHandler() {
@@ -48,28 +48,29 @@ public final class ClientHandler {
         if (level != trackedLevel) {
             trackedLevel = level;
             matches.clear();
-            ticksUntilScan = 0;
+            wasCrouching = false;
         }
 
-        if (level == null || minecraft.player == null || minecraft.screen != null || !Config.ENABLED.get()) {
+        if (level == null || minecraft.player == null || minecraft.screen != null || !Config.LOCATE_ENABLED.get()) {
             matches.clear();
-            ticksUntilScan = 0;
+            wasCrouching = false;
             return;
         }
+
+        if (!minecraft.player.isCrouching()) {
+            matches.clear();
+            wasCrouching = false;
+            return;
+        }
+        if (wasCrouching) {
+            return;
+        }
+        wasCrouching = true;
 
         ItemStack offhand = minecraft.player.getOffhandItem();
-        if (!minecraft.player.isCrouching()
-                || offhand.isEmpty()
-                || !isItem(minecraft.player.getMainHandItem(), WRENCH_ID)) {
-            matches.clear();
-            ticksUntilScan = 0;
+        if (offhand.isEmpty() || !isItem(minecraft.player.getMainHandItem(), WRENCH_ID)) {
             return;
         }
-
-        if (ticksUntilScan-- > 0) {
-            return;
-        }
-        ticksUntilScan = Math.max(0, Config.REFRESH_INTERVAL.get() - 1);
         scan(minecraft, level);
     }
 
