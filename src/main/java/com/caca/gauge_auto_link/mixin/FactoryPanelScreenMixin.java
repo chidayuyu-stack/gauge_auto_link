@@ -37,6 +37,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -69,8 +70,14 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
     @Unique private static final int MISSING_ICON_LIMIT = 9;
     /** 原料/产物数量上限，与 Create UI 调节上限一致 */
     @Unique private static final int MAX_AMOUNT = 64;
+    /** 无配方红字提示显示时长（tick，3 秒） */
+    @Unique private static final int NO_RECIPE_TIP_DURATION = 60;
     /** 部分匹配或零匹配时缺失的原料物品（点击后填充，renderWindow 绘制） */
     @Unique private List<Item> gauge_auto_link$missingItems = List.of();
+    /** 无配方提示文本（加号按钮右侧红字，3 秒后消失） */
+    @Unique private String gauge_auto_link$noRecipeTip = "";
+    /** 无配方提示截止 tick */
+    @Unique private int gauge_auto_link$noRecipeTipUntil = -1;
 
     @Unique
     private int gauge_auto_link$buttonX() {
@@ -115,6 +122,13 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
         if (gauge_auto_link$missingItems.size() > shown)
             graphics.drawString(font, "+" + (gauge_auto_link$missingItems.size() - shown),
                     x + MISSING_ICON_OFFSET + 2, y - 1 + shown * 18, 0xFFFF4444);
+
+        // 无配方提示：屏幕下方居中红字（3 秒后消失），风格对齐 Create 的红字状态标签
+        if (!gauge_auto_link$noRecipeTip.isEmpty()
+                && gauge_auto_link$noRecipeTipUntil > minecraft.gui.getGuiTicks()) {
+            int tipX = (graphics.guiWidth() - font.width(gauge_auto_link$noRecipeTip)) / 2;
+            graphics.drawString(font, gauge_auto_link$noRecipeTip, tipX, graphics.guiHeight() - 18, 0xFFFF5555);
+        }
     }
 
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
@@ -161,18 +175,17 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
                 : GaugeAutoLinkJeiPlugin.getRecipeInputStream(monitored);
         Iterator<GaugeAutoLinkJeiPlugin.RecipeInputInfo> recipeInputs = recipeInputStream.iterator();
         if (!recipeInputs.hasNext()) {
-            // 空物品静默（误操作）；有物品但无配方时声音 + 聊天栏提醒
+            // 空物品静默（误操作）；有物品但无配方时声音 + 加号按钮右侧红字提示
             if (monitored.isEmpty()) {
                 LOGGER.debug("gauge_auto_link: no item monitored, skipping connectable panel scan");
                 return;
             }
             if (ModList.get().isLoaded("jei")) {
-                minecraft.player.displayClientMessage(Component.literal(
-                        "§e[Gauge Auto Link] No known recipes for " + monitored.getHoverName().getString() + "."), false);
+                gauge_auto_link$noRecipeTip = "No known recipes for " + monitored.getHoverName().getString();
             } else {
-                minecraft.player.displayClientMessage(Component.literal(
-                        "§e[Gauge Auto Link] JEI is not installed - cannot look up recipes."), false);
+                gauge_auto_link$noRecipeTip = "JEI is not installed - cannot look up recipes";
             }
+            gauge_auto_link$noRecipeTipUntil = minecraft.gui.getGuiTicks() + NO_RECIPE_TIP_DURATION;
             AllSoundEvents.DENY.playAt(level, behaviour.panelBE().getBlockPos(), 1, 1, false);
             LOGGER.debug("gauge_auto_link: no JEI recipe inputs known for {}, skipping connectable panel scan",
                     monitored.getHoverName().getString());
@@ -303,7 +316,8 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
         outer:
         for (String candidate : candidates) {
             for (int i = 0; i < fullTypes.size(); i++) {
-                if (gauge_auto_link$addressMatchScore(candidate, fullTypes.get(i), fullTitles.get(i)) > 0) {
+                if (gauge_auto_link$addressMatchScore(candidate, fullTypes.get(i), fullTitles.get(i),
+                        behaviour.getFilter()) > 0) {
                     address = candidate;
                     connectTargets = fullAllocated.get(i);
                     chosenIndex = i;
@@ -367,12 +381,20 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
 
     /** 候选地址的匹配分数：配方种类路径（去命名空间，如 crafting）与显示名在地址中的出现次数总和（忽略大小写）；
      * 反向匹配：地址为关键词的简称子串（如"搅拌"是"自动搅拌"的子串）也计一次，要求地址至少 2 字符防误匹配。
-     * 0 = 不匹配。 */
+     * 染色产物（如红色羊毛）额外加入颜色词（英文名与本地化显示名，如 red / 红色）。0 = 不匹配。 */
     @Unique
-    private static int gauge_auto_link$addressMatchScore(String address, ResourceLocation type, String title) {
+    private static int gauge_auto_link$addressMatchScore(String address, ResourceLocation type, String title,
+                                                         ItemStack output) {
         String lower = address.toLowerCase(Locale.ROOT);
         int score = 0;
-        for (String keyword : new String[] {type.getPath(), title}) {
+        List<String> keywords = new ArrayList<>(List.of(type.getPath(), title));
+        // 染色产物：加入颜色词（英文名 + 当前语言显示名），地址如"红色-羊毛" / "red-wool" 可命中
+        DyeColor color = DyeColor.getColor(output);
+        if (color != null) {
+            keywords.add(color.getName());
+            keywords.add(Component.translatable("color.minecraft." + color.getName()).getString());
+        }
+        for (String keyword : keywords) {
             String key = keyword.toLowerCase(Locale.ROOT);
             boolean forward = false;
             for (int idx = lower.indexOf(key); idx != -1; idx = lower.indexOf(key, idx + key.length())) {
