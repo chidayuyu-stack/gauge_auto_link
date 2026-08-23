@@ -74,8 +74,17 @@ public final class RecipeMatcher {
                         connectable.add(other);
                 }
             }
-        // 距离优先：最近的先连接（distSqr 欧氏平方，稳定排序保留等距时的扫描序）
-        connectable.sort(Comparator.comparingDouble(p -> p.panelBE().getBlockPos().distSqr(center)));
+        // 上游深度优先、同深度距离优先：先选供给链更短（更接近源头）的面板，再按距离就近取。
+        // 合并槽位（如 17 色染色集合）竞争时，源头面板（无色等，深度 0）先于染色产物面板被选中
+        connectable.sort(Comparator.comparingInt((FactoryPanelBehaviour p) -> UpstreamDepth.ofPanel(p))
+                .thenComparingDouble(p -> p.panelBE().getBlockPos().distSqr(center)));
+        // 诊断：排序后的候选面板（位置 / 监控物品 / 上游深度 / 距离平方 / 已建立供给连接数）
+        LOGGER.debug("gauge_auto_link: connectable {} panels (sorted by depth, then distSqr):", connectable.size());
+        for (FactoryPanelBehaviour p : connectable)
+            LOGGER.debug("gauge_auto_link:   {} item={} depth={} distSqr={} targetedBy={}",
+                    p.getPanelPosition(), p.getFilter().getHoverName().getString(),
+                    UpstreamDepth.ofPanel(p), p.panelBE().getBlockPos().distSqr(center),
+                    p.targetedBy.size());
         // 完整匹配优先：收集所有完整匹配配方；无完整匹配时回退到第一个部分匹配的配方；
         // 零匹配时展示第一个配方的缺失原料。
         // 逐槽分配：每个槽从 connectable（已按距离排序）取最近未使用的匹配面板，每配方独立分配
@@ -115,8 +124,11 @@ public final class RecipeMatcher {
                 if (chosen != null) {
                     used.add(chosen);
                     allocated.add(chosen);
+                    LOGGER.debug("gauge_auto_link:   slot {} → panel {} (item {})",
+                            slot, chosen.getPanelPosition(), chosen.getFilter().getHoverName().getString());
                 } else {
                     missing.addAll(slot);
+                    LOGGER.debug("gauge_auto_link:   slot {} → no panel", slot);
                 }
             }
             if (allocated.isEmpty())
