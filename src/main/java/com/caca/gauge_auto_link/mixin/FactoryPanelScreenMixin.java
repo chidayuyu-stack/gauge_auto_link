@@ -1,58 +1,37 @@
 package com.caca.gauge_auto_link.mixin;
 
+import com.caca.gauge_auto_link.jei.GaugeAutoLinkJeiPlugin;
+import com.caca.gauge_auto_link.util.AddressPicker;
+import com.caca.gauge_auto_link.util.ClipboardAddressCollector;
+import com.caca.gauge_auto_link.util.RecipeMatcher;
+import com.simibubi.create.AllSoundEvents;
+import com.simibubi.create.content.logistics.AddressEditBox;
+import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBehaviour;
+import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConfigurationPacket;
+import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConnection;
+import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConnectionPacket;
+import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelScreen;
 import com.simibubi.create.foundation.gui.AllGuiTextures;
 import net.createmod.catnip.gui.AbstractSimiScreen;
+import net.createmod.catnip.platform.CatnipServices;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.fml.ModList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import com.caca.gauge_auto_link.jei.GaugeAutoLinkJeiPlugin;
-import com.simibubi.create.AllBlocks;
-import com.simibubi.create.AllSoundEvents;
-import com.simibubi.create.content.equipment.clipboard.ClipboardBlockEntity;
-import com.simibubi.create.content.equipment.clipboard.ClipboardEntry;
-import com.simibubi.create.content.logistics.AddressEditBox;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBehaviour;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBlock;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelBlockEntity;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConfigurationPacket;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConnection;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelConnectionPacket;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelPosition;
-import com.simibubi.create.content.logistics.factoryBoard.FactoryPanelScreen;
-import net.createmod.catnip.platform.CatnipServices;
-import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.core.component.DataComponentMap;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
-import net.minecraft.sounds.SoundEvents;
-import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.item.DyeColor;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.level.block.entity.BlockEntity;
-import net.neoforged.fml.ModList;
-import org.spongepowered.asm.mixin.Shadow;
-
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 import java.util.stream.Stream;
 
 @Mixin(FactoryPanelScreen.class)
@@ -68,8 +47,6 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
     @Unique private static final int MISSING_ICON_OFFSET = BUTTON_SIZE + 2 + 10;
     /** 缺失原料图标最大显示数，超出部分以 +N 文本省略 */
     @Unique private static final int MISSING_ICON_LIMIT = 9;
-    /** 原料/产物数量上限，与 Create UI 调节上限一致 */
-    @Unique private static final int MAX_AMOUNT = 64;
     /** 无配方红字提示显示时长（tick，3 秒） */
     @Unique private static final int NO_RECIPE_TIP_DURATION = 60;
     /** 部分匹配或零匹配时缺失的原料物品（点击后填充，renderWindow 绘制） */
@@ -158,7 +135,8 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
         }
     }
 
-    /** 扫描可连接范围内的非空面板，按配方顺序找第一个有原料面板匹配的配方，自动连接该配方的全部原料面板。 */
+    /** 自动连接主流程（薄壳）：获取配方流 → 决策交给 RecipeMatcher（配方集合）与 AddressPicker（地址+配平）
+     * → 按结果执行副作用（提示/声音/发包/状态同步）。 */
     @Unique
     private void gauge_auto_link$logNearbyPanels() {
         ClientLevel level = minecraft.level;
@@ -191,273 +169,51 @@ public abstract class FactoryPanelScreenMixin extends AbstractSimiScreen {
                     monitored.getHoverName().getString());
             return;
         }
-        // 可连接性与配方无关，一次扫描全部候选。
-        // 位置预筛（与 Create checkForIssues 同公式，保证不误滤）：
-        // 1. 同表面 —— 两面板相对位移沿连接方向轴的分量为 0，只需扫描垂直朝向轴的平面
-        // 2. 距离 —— diff.closerThan(ZERO, 16) 即欧氏距离平方 < 256
-        FactoryPanelBlockEntity be = behaviour.panelBE();
-        BlockPos center = be.getBlockPos();
-        Direction.Axis axis = FactoryPanelBlock.connectedDirection(be.getBlockState()).getAxis();
-        int x0 = center.getX();
-        int y0 = center.getY();
-        int z0 = center.getZ();
-        List<FactoryPanelBehaviour> connectable = new ArrayList<>();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        for (int a = -16; a <= 16; a++)
-            for (int b = -16; b <= 16; b++) {
-                if (a * a + b * b >= 256)
-                    continue;
-                switch (axis) {
-                    case X -> pos.set(x0, y0 + a, z0 + b);
-                    case Y -> pos.set(x0 + a, y0, z0 + b);
-                    case Z -> pos.set(x0 + a, y0 + b, z0);
-                }
-                BlockEntity candidate = level.getBlockEntity(pos);
-                if (!(candidate instanceof FactoryPanelBlockEntity candidateBE))
-                    continue;
-                for (FactoryPanelBehaviour other : candidateBE.panels.values()) {
-                    if (other == behaviour || other.getFilter().isEmpty())
-                        continue;
-                    if (FactoryPanelConnectionHandlerAccessor.callCheckForIssues(behaviour, other) == null)
-                        connectable.add(other);
-                }
-            }
-        // 距离优先：最近的先连接（distSqr 欧氏平方，稳定排序保留等距时的扫描序）
-        connectable.sort(Comparator.comparingDouble(p -> p.panelBE().getBlockPos().distSqr(center)));
-        // 完整匹配优先：收集所有完整匹配配方；无完整匹配时回退到第一个部分匹配的配方；
-        // 零匹配时展示第一个配方的缺失原料。
-        // 逐槽分配：每个槽从 connectable（已按距离排序）取最近未使用的匹配面板，每配方独立分配
-        List<FactoryPanelBehaviour> partial = null;
-        List<Item> missingPartial = null;
-        // 第一个配方的全部槽位物品：零匹配兜底展示（走到兜底分支时循环必已消费过配方，非 null）
-        List<Item> firstMissing = null;
-        // 各类选中配方的种类（JEI 类别 uid）与当前语言下的显示名
-        ResourceLocation partialType = null;
-        ResourceLocation firstType = null;
-        String partialTitle = null;
-        String firstTitle = null;
-        // 所有完整匹配配方：类型 uid / 显示名 / 分配到的原料面板 / 每槽需求份数 / 单次产物数量
-        List<ResourceLocation> fullTypes = new ArrayList<>();
-        List<String> fullTitles = new ArrayList<>();
-        List<List<FactoryPanelBehaviour>> fullAllocated = new ArrayList<>();
-        List<List<Integer>> fullSlotCounts = new ArrayList<>();
-        List<Integer> fullOutputCounts = new ArrayList<>();
-        while (recipeInputs.hasNext()) {
-            GaugeAutoLinkJeiPlugin.RecipeInputInfo info = recipeInputs.next();
-            List<Set<Item>> slots = info.slots();
-            if (firstMissing == null) {
-                firstMissing = new ArrayList<>();
-                firstType = info.recipeType();
-                firstTitle = info.title();
-                for (Set<Item> slot : slots)
-                    firstMissing.addAll(slot);
-            }
-            List<FactoryPanelBehaviour> allocated = new ArrayList<>();
-            Set<FactoryPanelBehaviour> used = new HashSet<>();
-            List<Item> missing = new ArrayList<>();
-            for (Set<Item> slot : slots) {
-                FactoryPanelBehaviour chosen = connectable.stream()
-                        .filter(p -> !used.contains(p) && slot.contains(p.getFilter().getItem()))
-                        .findFirst()
-                        .orElse(null);
-                if (chosen != null) {
-                    used.add(chosen);
-                    allocated.add(chosen);
-                } else {
-                    missing.addAll(slot);
-                }
-            }
-            if (allocated.isEmpty())
-                continue;
-            if (allocated.size() < slots.size() && partial == null) {
-                partial = allocated;
-                missingPartial = missing;
-                partialType = info.recipeType();
-                partialTitle = info.title();
-            }
-            if (allocated.size() == slots.size()) {
-                fullTypes.add(info.recipeType());
-                fullTitles.add(info.title());
-                fullAllocated.add(allocated);
-                fullSlotCounts.add(info.slotCounts());
-                fullOutputCounts.add(info.outputCount());
-            }
-        }
-        if (fullTypes.isEmpty()) {
-            // 无完整匹配：部分匹配 / 零匹配，不连接任何仪表，仅展示缺失原料
-            if (partial == null) {
-                gauge_auto_link$missingItems = firstMissing;
-                LOGGER.debug("gauge_auto_link: no panel matched, showing first recipe's {} missing items, recipe type {} ({})",
-                        firstMissing.size(), firstType, firstTitle);
-            } else {
-                gauge_auto_link$missingItems = missingPartial;
-                LOGGER.debug("gauge_auto_link: partial match, missing {} raw items, not connecting, recipe type {} ({})",
-                        missingPartial.size(), partialType, partialTitle);
-            }
-            AllSoundEvents.DENY.playAt(level, center, 1, 1, false);
+        // 核心决策一：配方集合确定（面板扫描 + 槽位分配）
+        RecipeMatcher.Result result = RecipeMatcher.match(behaviour, level, recipeInputs);
+        if (result instanceof RecipeMatcher.Result.NoMatch noMatch) {
+            // 无完整匹配：不连接，展示缺失原料 + 拒绝音
+            gauge_auto_link$missingItems = noMatch.missingItems();
+            AllSoundEvents.DENY.playAt(level, behaviour.panelBE().getBlockPos(), 1, 1, false);
             return;
         }
-        gauge_auto_link$missingItems = List.of();
-        // 打印所有完整匹配配方的类型（uid + 显示名）
-        List<String> fullTypesDesc = new ArrayList<>();
-        for (int i = 0; i < fullTypes.size(); i++)
-            fullTypesDesc.add(fullTypes.get(i) + " (" + fullTitles.get(i) + ")");
-        LOGGER.debug("gauge_auto_link: full match recipe types {}", fullTypesDesc);
-        // 连接成功：打印当前仪表面板配方地址输入框的全部候选地址
-        List<String> candidates = gauge_auto_link$collectAddressCandidates(behaviour.recipeAddress);
+        // 收集候选地址（当前地址 + 背包剪贴板 + 附近 32 格剪贴板方块），供地址选择使用
+        List<String> candidates = ClipboardAddressCollector.collect(behaviour.recipeAddress);
         LOGGER.debug("gauge_auto_link: gauge panel {} recipe address candidates {}",
                 behaviour.getPanelPosition(), candidates);
-        // 地址选择（剪贴板顺序优先）：按剪贴板顺序扫描候选地址（首项即当前地址），
-        // 第一个命中任一完整匹配配方类型的地址被选中；连接跟随地址 —— 连接该命中配方。
-        // 选中地址与当前地址相同则跳过设置（已匹配）；无任何候选命中则地址保持原值不动，回退连接第一个完整匹配配方。
-        String address = behaviour.recipeAddress;
-        List<FactoryPanelBehaviour> connectTargets = null;
-        int chosenIndex = -1;
-        outer:
-        for (String candidate : candidates) {
-            for (int i = 0; i < fullTypes.size(); i++) {
-                if (gauge_auto_link$addressMatchScore(candidate, fullTypes.get(i), fullTitles.get(i),
-                        behaviour.getFilter()) > 0) {
-                    address = candidate;
-                    connectTargets = fullAllocated.get(i);
-                    chosenIndex = i;
-                    LOGGER.debug("gauge_auto_link: matched recipe address '{}' for gauge panel {} (recipe type {} ({}))",
-                            candidate, behaviour.getPanelPosition(), fullTypes.get(i), fullTitles.get(i));
-                    break outer;
-                }
-            }
-        }
-        if (connectTargets == null) {
-            // 无候选命中：地址保持原值不动，回退连接第一个完整匹配配方
-            connectTargets = fullAllocated.get(0);
-            chosenIndex = 0;
-            LOGGER.debug("gauge_auto_link: no address candidate matched, keeping address '{}', connecting first full match, recipe type {} ({})",
-                    behaviour.recipeAddress, fullTypes.get(0), fullTitles.get(0));
-        }
+        // 核心决策二：地址选择（两级打分，同时确定配方）+ 数量配平
+        AddressPicker.Plan plan = AddressPicker.pick((RecipeMatcher.Result.Full) result, candidates,
+                behaviour.getFilter(), behaviour.recipeAddress, behaviour.getPanelPosition());
+        gauge_auto_link$missingItems = List.of();
         // 声音反馈：完整匹配 → 连接音
         if (minecraft.player != null)
             minecraft.player.playSound(SoundEvents.AMETHYST_BLOCK_PLACE, 1, 1);
 
         // 先发连接包建立所有连接，再发配置包（服务端按序处理：配置包执行时连接已存在，原料数量才能生效）
-        for (FactoryPanelBehaviour target : connectTargets) {
+        for (FactoryPanelBehaviour target : plan.connectTargets()) {
             LOGGER.debug("gauge_auto_link: auto-connecting {} to {}", target.getPanelPosition(), behaviour.getPanelPosition());
             CatnipServices.NETWORK.sendToServer(new FactoryPanelConnectionPacket(
                     target.getPanelPosition(), behaviour.getPanelPosition(), false));
         }
-
-        // 数量配平：k = min(⌊64/产物数⌋, 各原料槽 ⌊64/需求份数⌋)，至少 1；
-        // 产物数量 = 产物数×k，每个原料连接 = 需求份数×k，产物与所有原料均不超过上限
-        int outCount = fullOutputCounts.get(chosenIndex);
-        int k = MAX_AMOUNT / outCount;
-        List<Integer> slotCounts = fullSlotCounts.get(chosenIndex);
-        for (int count : slotCounts)
-            k = Math.min(k, MAX_AMOUNT / count);
-        k = Math.max(1, k);
-        int outputAmount = outCount * k;
-        Map<FactoryPanelPosition, Integer> inputs = new HashMap<>();
-        for (int i = 0; i < connectTargets.size(); i++)
-            inputs.put(connectTargets.get(i).getPanelPosition(), slotCounts.get(i) * k);
         FactoryPanelConfigurationPacket packet = new FactoryPanelConfigurationPacket(
-                behaviour.getPanelPosition(), address, inputs,
-                behaviour.activeCraftingArrangement, outputAmount,
+                behaviour.getPanelPosition(), plan.address(), plan.inputs(),
+                behaviour.activeCraftingArrangement, plan.outputAmount(),
                 behaviour.promiseClearingInterval, null, false, false, false);
         CatnipServices.NETWORK.sendToServer(packet);
         // 同步客户端状态：数量 + 地址（行为字段与当前 GUI 地址框立即显示）
-        behaviour.recipeOutput = outputAmount;
+        behaviour.recipeOutput = plan.outputAmount();
         // 本地模拟服务端状态：新连接直接写入 targetedBy（配平数量），使 GUI 的 updateConfigs 与
         // 关闭 GUI 时 sendIt 发出的都是真值，避免网络时序（同步慢于配置包处理）下被 GUI 快照回滚；
         // 服务端同步包返回后覆盖为最终一致
-        for (int i = 0; i < connectTargets.size(); i++)
-            behaviour.targetedBy.put(connectTargets.get(i).getPanelPosition(),
-                    new FactoryPanelConnection(connectTargets.get(i).getPanelPosition(), slotCounts.get(i) * k));
+        for (FactoryPanelBehaviour target : plan.connectTargets())
+            behaviour.targetedBy.put(target.getPanelPosition(),
+                    new FactoryPanelConnection(target.getPanelPosition(), plan.inputs().get(target.getPanelPosition())));
         // 地址覆盖：选中地址与当前地址不同才设置（相同 = 当前地址已匹配，跳过）
-        if (!address.equals(behaviour.recipeAddress)) {
-            behaviour.recipeAddress = address;
-            addressBox.setValue(address);
+        if (!plan.address().equals(behaviour.recipeAddress)) {
+            behaviour.recipeAddress = plan.address();
+            addressBox.setValue(plan.address());
         }
         LOGGER.debug("gauge_auto_link: balanced gauge panel {} k={}, output {}, inputs {}",
-                behaviour.getPanelPosition(), k, outputAmount, inputs);
-    }
-
-    /** 候选地址的匹配分数：配方种类路径（去命名空间，如 crafting）与显示名在地址中的出现次数总和（忽略大小写）；
-     * 反向匹配：地址为关键词的简称子串（如"搅拌"是"自动搅拌"的子串）也计一次，要求地址至少 2 字符防误匹配。
-     * 染色产物（如红色羊毛）额外加入颜色词（英文名与本地化显示名，如 red / 红色）。0 = 不匹配。 */
-    @Unique
-    private static int gauge_auto_link$addressMatchScore(String address, ResourceLocation type, String title,
-                                                         ItemStack output) {
-        String lower = address.toLowerCase(Locale.ROOT);
-        int score = 0;
-        List<String> keywords = new ArrayList<>(List.of(type.getPath(), title));
-        // 染色产物：加入颜色词（英文名 + 当前语言显示名），地址如"红色-羊毛" / "red-wool" 可命中
-        DyeColor color = DyeColor.getColor(output);
-        if (color != null) {
-            keywords.add(color.getName());
-            keywords.add(Component.translatable("color.minecraft." + color.getName()).getString());
-        }
-        for (String keyword : keywords) {
-            String key = keyword.toLowerCase(Locale.ROOT);
-            boolean forward = false;
-            for (int idx = lower.indexOf(key); idx != -1; idx = lower.indexOf(key, idx + key.length())) {
-                score++;
-                forward = true;
-            }
-            // 反向：地址是关键词的简称子串（至少 2 字符，且未正向命中时避免重复计分）
-            if (!forward && lower.length() >= 2 && key.indexOf(lower) != -1)
-                score++;
-        }
-        return score;
-    }
-
-    /** 收集配方地址输入框的全部候选地址，与 Create AddressEditBoxHelper 规则一致：
-     * 当前面板地址 + 背包中的剪贴板 + 附近 32 格内剪贴板方块中 "#xxx" 形式的条目（去重、保留顺序）。 */
-    @Unique
-    private static List<String> gauge_auto_link$collectAddressCandidates(String localAddress) {
-        List<String> candidates = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        if (localAddress != null && seen.add(localAddress))
-            candidates.add(localAddress);
-        Minecraft mc = Minecraft.getInstance();
-        Player player = mc.player;
-        if (player == null)
-            return candidates;
-        for (int i = 0; i < Inventory.INVENTORY_SIZE; i++)
-            gauge_auto_link$appendAddresses(candidates, seen, player.getInventory().getItem(i));
-        ClientLevel level = (ClientLevel) mc.level;
-        if (level == null)
-            return candidates;
-        BlockPos origin = player.blockPosition();
-        // 扫描附近 32 格球体内的剪贴板方块（点击时执行一次，开销可接受）
-        for (BlockPos pos : BlockPos.betweenClosed(
-                origin.offset(-32, -32, -32), origin.offset(32, 32, 32))) {
-            if (!level.isLoaded(pos) || pos.distSqr(origin) > 32 * 32)
-                continue;
-            BlockEntity be = level.getBlockEntity(pos);
-            if (be instanceof ClipboardBlockEntity cbe)
-                gauge_auto_link$appendAddresses(candidates, seen, cbe.components());
-        }
-        return candidates;
-    }
-
-    @Unique
-    private static void gauge_auto_link$appendAddresses(List<String> candidates, Set<String> seen, ItemStack item) {
-        if (item == null || !AllBlocks.CLIPBOARD.isIn(item))
-            return;
-        gauge_auto_link$appendAddresses(candidates, seen, item.getComponents());
-    }
-
-    @Unique
-    private static void gauge_auto_link$appendAddresses(List<String> candidates, Set<String> seen, DataComponentMap components) {
-        for (List<ClipboardEntry> page : ClipboardEntry.readAll(components))
-            for (ClipboardEntry entry : page) {
-                String text = entry.text.getString();
-                if (entry.checked || !text.startsWith("#") || text.length() == 1)
-                    continue;
-                String address = text.substring(1);
-                if (address.isBlank())
-                    continue;
-                String trim = address.trim();
-                if (seen.add(trim))
-                    candidates.add(trim);
-            }
+                behaviour.getPanelPosition(), plan.k(), plan.outputAmount(), plan.inputs());
     }
 }
